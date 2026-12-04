@@ -1,0 +1,111 @@
+# Reference definition of the OpenShift CD pipeline (Exercise 7).
+# You can build the same pipeline in the OpenShift console Pipeline Builder.
+# Prerequisites: kubectl apply -f .tekton/tasks.yml ; kubectl apply -f .tekton/pvc.yml
+# The git-clone and buildah tasks are the ClusterTasks available in the lab cluster
+# (use taskRef kind: Task if your cluster ships them as namespaced tasks).
+---
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: flake8
+spec:
+  description: Lint the service package with flake8.
+  workspaces:
+    - name: source
+  params:
+    - name: image
+      type: string
+      default: python:3.9-slim
+    - name: args
+      type: string
+      default: "--count --max-complexity=10 --max-line-length=127 --statistics"
+  steps:
+    - name: lint
+      image: $(params.image)
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/bin/bash
+        set -e
+        python -m pip install --upgrade pip wheel
+        pip install flake8==4.0.1
+        flake8 service --count --select=E9,F63,F7,F82 --show-source --statistics
+        flake8 service $(params.args)
+---
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: cd-pipeline
+spec:
+  workspaces:
+    - name: output
+  params:
+    - name: repo-url
+      type: string
+    - name: branch
+      type: string
+      default: main
+    - name: build-image
+      type: string
+      description: Image to build and deploy, e.g. image-registry.openshift-image-registry.svc:5000/$SN_ICR_NAMESPACE/cicd-app:latest
+    - name: app-name
+      type: string
+      default: cicd-app
+  tasks:
+    - name: cleanup
+      workspaces:
+        - name: source
+          workspace: output
+      taskRef:
+        name: cleanup
+    - name: git-clone
+      runAfter: [cleanup]
+      workspaces:
+        - name: output
+          workspace: output
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.branch)
+        - name: deleteExisting
+          value: "true"
+      taskRef:
+        name: git-clone
+        kind: ClusterTask
+    - name: flake8
+      runAfter: [git-clone]
+      workspaces:
+        - name: source
+          workspace: output
+      taskRef:
+        name: flake8
+    - name: nose
+      runAfter: [flake8]
+      workspaces:
+        - name: source
+          workspace: output
+      params:
+        - name: args
+          value: "-v --with-spec --spec-color"
+      taskRef:
+        name: nose
+    - name: buildah
+      runAfter: [nose]
+      workspaces:
+        - name: source
+          workspace: output
+      params:
+        - name: IMAGE
+          value: $(params.build-image)
+      taskRef:
+        name: buildah
+        kind: ClusterTask
+  finally:
+    - name: deploy
+      params:
+        - name: SCRIPT
+          value: |
+            oc create deployment $(params.app-name) --image=$(params.build-image) --dry-run=client -o yaml | oc apply -f -
+      taskRef:
+        name: openshift-client
+        kind: ClusterTask
